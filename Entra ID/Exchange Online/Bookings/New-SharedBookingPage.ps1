@@ -1,110 +1,97 @@
 <#
 .SYNOPSIS
-    Creates a shared Microsoft Bookings page and assigns two or more administrators by UPN lookup.
+    Creates an Entra ID app registration and enterprise app for Microsoft Bookings with Graph application permissions (app-only jobs such as Add-BookingPageAdmin.ps1) and delegated permissions (admin-run booking page creation), grants admin consent for both, configures interactive sign-in, and issues a client secret.
 
 .NOTES
     Author: Josh Block
-    Date: 11.16.2026
+    Date: 11.30.2026
     Type: Public
-    Version: 1.2.0
+    Version: 1.2.1
 
 .LINK
     https://github.com/j0shbl0ck
-    https://learn.microsoft.com/en-us/graph/api/bookingbusiness-post-bookingbusinesses
-    https://learn.microsoft.com/en-us/graph/api/bookingbusiness-post-staffmembers
-    https://learn.microsoft.com/en-us/powershell/module/microsoft.graph.bookings/new-mgbookingbusiness
+    https://learn.microsoft.com/en-us/graph/api/resources/booking-api-overview
+    https://learn.microsoft.com/en-us/graph/permissions-reference
+    https://learn.microsoft.com/en-us/powershell/module/microsoft.graph.applications/new-mgapplication
+    https://learn.microsoft.com/en-us/graph/api/oauth2permissiongrant-post
 #>
 
-# Run as an M365 Administration Team member (must have Bookings creation rights via OWA mailbox policy).
-# Creating a booking page requires DELEGATED Bookings.Manage.All - app-only is not supported by Microsoft.
-# Signs in through the Bookings enterprise app (built by New-BookingsEnterpriseApp.ps1 v1.1.0+), which has
-# delegated permissions pre-consented, so users get a normal sign-in with no consent prompt.
-# The person running this needs a license with the Microsoft Bookings service plan enabled.
-# Requires Microsoft.Graph.Authentication, Microsoft.Graph.Bookings, Microsoft.Graph.Users.
+# Run in PowerShell 5.1 or 7.
+# Requires Microsoft.Graph.Authentication, Microsoft.Graph.Applications, Microsoft.Graph.Identity.SignIns.
+# Run as Global Admin / Privileged Role Admin (needed to grant admin consent).
+# Re-run against an existing app to add any missing permissions - existing grants are kept.
 
 Clear-Host
 
 #region Config
-$StaffTimeZone         = "Central Standard Time"
-$RemoveRunnerFromStaff = $false      # $true = remove the person running the script if they were auto-added and aren't one of the admins
-$PublishOnCreate       = $false      # $true = publish immediately (usually leave off so admins can add services first)
-$MaxRetries            = 6           # retries while the new booking mailbox provisions
-$RetryDelaySeconds     = 15
+$GraphAppId       = "00000003-0000-0000-c000-000000000000"   # Microsoft Graph (well-known)
+$DefaultAppName   = "Bookings-Management-App"
+$DefaultSecretMos = 12
+
+# Application (app-only) permissions - used with the client secret (Add-BookingPageAdmin.ps1 and other jobs)
+$AppRoles = @(
+    "Bookings.Read.All"                    # list booking pages (app-only GET by ID can return 401 without it)
+    "BookingsAppointment.ReadWrite.All"    # documented least-privileged app permission for reading a booking page
+    "Bookings.ReadWrite.All"               # read/add/promote staff members
+    "User.Read.All"                        # resolve admin UPNs and booking mailbox usernames
+)
+# Optional higher privilege. Not needed by any current script; app-only still CANNOT create booking pages.
+$OptionalAppRoles = @("Bookings.Manage.All")
+
+# Delegated permissions - used by New-SharedBookingPage.ps1 (admin signs in through this app, no secret)
+$DelegatedScopes = @("Bookings.Manage.All", "User.Read.All")
 #endregion
 
 #region Functions
-function Write-Step   { param([string]$m) Write-Host "`n>> $m" -ForegroundColor Cyan }
-function Write-Ok     { param([string]$m) Write-Host "   [OK]   $m" -ForegroundColor Green }
-function Write-Warn   { param([string]$m) Write-Host "   [WARN] $m" -ForegroundColor Yellow }
-function Write-Fail   { param([string]$m) Write-Host "   [FAIL] $m" -ForegroundColor Red }
-
-function Resolve-AdminUser {
-    param([string]$Label)
-    while ($true) {
-        $upn = (Read-Host "$Label UPN").Trim()
-        if ([string]::IsNullOrWhiteSpace($upn)) { Write-Warn "UPN cannot be blank."; continue }
-        try {
-            $u = Get-MgUser -UserId $upn -Property Id, DisplayName, Mail, UserPrincipalName, AccountEnabled -ErrorAction Stop
-            if (-not $u.AccountEnabled) { Write-Warn "$upn is disabled. Enter a different user."; continue }
-            if (-not $u.Mail)           { Write-Warn "$upn has no mailbox/mail address. Enter a different user."; continue }
-            Write-Ok "$($u.DisplayName) <$($u.Mail)>"
-            return $u
-        }
-        catch {
-            Write-Warn "User '$upn' not found. Try again."
-        }
-    }
-}
-
-function Invoke-WithRetry {
-    param([scriptblock]$Action, [string]$What)
-    for ($i = 1; $i -le $MaxRetries; $i++) {
-        try { return & $Action }
-        catch {
-            if ($i -eq $MaxRetries) { throw }
-            Write-Warn "$What not ready yet (attempt $i/$MaxRetries). Waiting $RetryDelaySeconds sec..."
-            Start-Sleep -Seconds $RetryDelaySeconds
-        }
-    }
-}
+function Write-Step    { param([string]$m) Write-Host "`n>> $m" -ForegroundColor Cyan }
+function Write-Ok      { param([string]$m) Write-Host "   [OK]   $m" -ForegroundColor Green }
+function Write-Warn    { param([string]$m) Write-Host "   [WARN] $m" -ForegroundColor Yellow }
+function Write-Fail    { param([string]$m) Write-Host "   [FAIL] $m" -ForegroundColor Red }
+function Write-DryRun  { param([string]$m) Write-Host "   [DRY]  $m" -ForegroundColor Magenta }
 #endregion
 
 #region Module check
 Write-Step "Checking Microsoft Graph modules"
-foreach ($mod in @("Microsoft.Graph.Authentication", "Microsoft.Graph.Bookings", "Microsoft.Graph.Users")) {
+$Modules = @("Microsoft.Graph.Authentication", "Microsoft.Graph.Applications", "Microsoft.Graph.Identity.SignIns")
+foreach ($mod in $Modules) {
     if (-not (Get-Module -ListAvailable -Name $mod)) {
         Write-Fail "$mod is not installed. Run your module installer first."
         return
     }
     Write-Ok "$mod found"
 }
-Import-Module Microsoft.Graph.Authentication, Microsoft.Graph.Bookings, Microsoft.Graph.Users -ErrorAction Stop
+Import-Module $Modules -ErrorAction Stop
+#endregion
+
+#region Prompts
+Write-Host "`n=== Bookings Enterprise App Builder ===" -ForegroundColor White
+
+$AppName = Read-Host "App display name [$DefaultAppName]"
+if ([string]::IsNullOrWhiteSpace($AppName)) { $AppName = $DefaultAppName }
+
+Write-Host "`nApplication permissions (always added): $($AppRoles -join ', ')" -ForegroundColor Gray
+Write-Host "Delegated permissions   (always added): $($DelegatedScopes -join ', ')" -ForegroundColor Gray
+
+$RequestedRoles = @($AppRoles)
+if ((Read-Host "Also add $($OptionalAppRoles -join ', ') as an application permission? Not required (Y/N) [N]") -match '^[Yy]') {
+    $RequestedRoles += $OptionalAppRoles
+}
+
+$SecretMonths = Read-Host "Client secret lifetime in months (1-24) [$DefaultSecretMos]"
+if (-not ($SecretMonths -as [int]) -or [int]$SecretMonths -lt 1 -or [int]$SecretMonths -gt 24) { $SecretMonths = $DefaultSecretMos }
+$SecretMonths = [int]$SecretMonths
+
+$DryRun = (Read-Host "Dry run? No changes will be made (Y/N) [Y]") -notmatch '^[Nn]'
+if ($DryRun) { Write-Host "`n*** DRY RUN MODE - nothing will be created ***" -ForegroundColor Magenta }
 #endregion
 
 #region Connect
-Write-Host "`n=== Connect through the Bookings enterprise app ===" -ForegroundColor White
-Write-Host "Use the Tenant ID and Application ID from New-BookingsEnterpriseApp.ps1 (no secret needed)." -ForegroundColor Gray
-
-$GuidPattern = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
-do {
-    $TenantId = (Read-Host "Tenant ID").Trim()
-    if ($TenantId -notmatch $GuidPattern) { Write-Warn "Tenant ID must be a GUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)." }
-} until ($TenantId -match $GuidPattern)
-do {
-    $AppId = (Read-Host "Application (client) ID").Trim()
-    if ($AppId -notmatch $GuidPattern) { Write-Warn "Application ID must be a GUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)." }
-} until ($AppId -match $GuidPattern)
-
-Write-Step "Signing in to Microsoft Graph (delegated, through app $AppId)"
+Write-Step "Connecting to Microsoft Graph (delegated admin)"
 try {
-    Connect-MgGraph -ClientId $AppId -TenantId $TenantId -Scopes "Bookings.Manage.All", "User.Read.All" -NoWelcome -ErrorAction Stop
+    Connect-MgGraph -Scopes "Application.ReadWrite.All", "AppRoleAssignment.ReadWrite.All", "DelegatedPermissionGrant.ReadWrite.All" -NoWelcome -ErrorAction Stop
     $ctx = Get-MgContext
-    if ($ctx.AuthType -ne "Delegated") {
-        Write-Fail "Connected as app-only. Booking pages can only be created by a signed-in user. Aborting."
-        Disconnect-MgGraph | Out-Null
-        return
-    }
-    Write-Ok "Connected as $($ctx.Account) via $($ctx.AppName)"
+    $TenantId = $ctx.TenantId
+    Write-Ok "Connected as $($ctx.Account) to tenant $TenantId"
 }
 catch {
     Write-Fail "Graph connection failed: $($_.Exception.Message)"
@@ -112,185 +99,250 @@ catch {
 }
 #endregion
 
-#region Prompts
-Write-Host "`n=== Shared Booking Page Builder ===" -ForegroundColor White
-
-do {
-    $PageName = (Read-Host "Booking page name").Trim()
-} until (-not [string]::IsNullOrWhiteSpace($PageName))
-
-Write-Step "Looking up administrators"
-$Admins = [System.Collections.Generic.List[object]]::new()
-
-# Two admins required, then optional extras
-$n = 1
-while ($true) {
-    if ($n -gt 2) {
-        if ((Read-Host "Add another admin? (Y/N) [N]") -notmatch '^[Yy]') { break }
-    }
-    $candidate = Resolve-AdminUser -Label "Admin $n"
-    if ($Admins.Id -contains $candidate.Id) {
-        Write-Warn "$($candidate.DisplayName) is already in the admin list. Enter a different user."
-        continue
-    }
-    $Admins.Add($candidate)
-    $n++
+#region Resolve Graph permissions
+Write-Step "Resolving permissions from the Microsoft Graph service principal"
+try {
+    $GraphSp = Get-MgServicePrincipal -Filter "appId eq '$GraphAppId'" -ErrorAction Stop
 }
-$Admin1 = $Admins[0]
+catch {
+    Write-Fail "Could not read the Microsoft Graph service principal: $($_.Exception.Message)"
+    return
+}
+
+# Application permissions (app roles)
+$ResolvedRoles = @()
+foreach ($roleName in $RequestedRoles) {
+    $role = $GraphSp.AppRoles | Where-Object { $_.Value -eq $roleName -and $_.AllowedMemberTypes -contains "Application" }
+    if ($role) { $ResolvedRoles += $role; Write-Ok "Application: $roleName -> $($role.Id)" }
+    else       { Write-Warn "$roleName is not available as an application permission - skipping" }
+}
+
+# Delegated permissions (OAuth2 scopes)
+$ResolvedScopes = @()
+foreach ($scopeName in $DelegatedScopes) {
+    $scope = $GraphSp.Oauth2PermissionScopes | Where-Object { $_.Value -eq $scopeName }
+    if ($scope) { $ResolvedScopes += $scope; Write-Ok "Delegated:   $scopeName -> $($scope.Id)" }
+    else        { Write-Warn "$scopeName is not available as a delegated permission - skipping" }
+}
+
+if (-not $ResolvedRoles -and -not $ResolvedScopes) {
+    Write-Fail "No requested permissions could be resolved. Aborting."
+    return
+}
 #endregion
 
-#region Duplicate check
-Write-Step "Checking for an existing page named '$PageName'"
-# Booking pages are backed by a mailbox account in Entra ID, so check the directory
-# instead of listing booking businesses (that call can return "Forbidden Access" under delegated auth).
-try {
-    $safeName = $PageName.Replace("'", "''")
-    $existing = Get-MgUser -Filter "displayName eq '$safeName'" -Property Id, DisplayName, Mail, UserPrincipalName -All -ErrorAction Stop
-    if ($existing) {
-        Write-Fail "An account named '$PageName' already exists ($(($existing | Select-Object -First 1).UserPrincipalName)). Choose a different name. Aborting."
+#region Create app registration
+Write-Step "Creating app registration '$AppName'"
+$safeName = $AppName.Replace("'", "''")
+$existing = Get-MgApplication -Filter "displayName eq '$safeName'" -ErrorAction SilentlyContinue
+$CreateSecret = $true
+if ($existing) {
+    Write-Warn "An app named '$AppName' already exists (AppId $($existing[0].AppId))."
+    if ((Read-Host "Use the existing app and update its configuration? (Y/N) [N]") -notmatch '^[Yy]') {
+        Write-Host "Exiting without changes." -ForegroundColor Yellow
         return
     }
-    Write-Ok "Name is available"
+    $App = $existing | Select-Object -First 1
+    # Existing app likely already has a working secret - only make a new one if asked
+    $CreateSecret = (Read-Host "Create a NEW client secret? Existing secrets keep working (Y/N) [N]") -match '^[Yy]'
 }
-catch {
-    Write-Warn "Could not check the directory for '$PageName': $($_.Exception.Message). Continuing."
-}
-#endregion
 
-#region Confirm
-Write-Host "`n--------------- REVIEW ---------------" -ForegroundColor White
-Write-Host "Page name : $PageName"
-for ($i = 0; $i -lt $Admins.Count; $i++) {
-    Write-Host ("Admin {0,-4}: {1} <{2}>" -f ($i + 1), $Admins[$i].DisplayName, $Admins[$i].Mail)
-}
-Write-Host "Publish   : $PublishOnCreate"
-Write-Host "--------------------------------------" -ForegroundColor White
-if ((Read-Host "Create this booking page? (Y/N) [N]") -notmatch '^[Yy]') {
-    Write-Host "Cancelled. No changes made." -ForegroundColor Yellow
-    return
-}
-#endregion
-
-#region Create booking page
-Write-Step "Creating booking page '$PageName'"
-try {
-    $Business = New-MgBookingBusiness -BodyParameter @{
-        displayName        = $PageName
-        email              = $Admin1.Mail
-        defaultCurrencyIso = "USD"
-    } -ErrorAction Stop
-    $BusinessId = $Business.Id
-    Write-Ok "Created. Booking ID / mailbox: $BusinessId"
-}
-catch {
-    Write-Fail "Booking page creation failed: $($_.Exception.Message)"
-    Write-Host "   Check that $($ctx.Account) has Bookings creation rights (OWA mailbox policy)." -ForegroundColor Yellow
-    return
-}
-#endregion
-
-#region Inspect auto-added staff
-Write-Step "Checking staff that Bookings added automatically"
-$Staff = @()
-try {
-    $Staff = Invoke-WithRetry -What "Booking mailbox" -Action {
-        Get-MgBookingBusinessStaffMember -BookingBusinessId $BusinessId -All -ErrorAction Stop
+# Build the permission list. For an existing app, keep any Graph permissions it already declares (merge, don't drop).
+$ResourceAccess  = @($ResolvedRoles  | ForEach-Object { @{ Id = $_.Id; Type = "Role"  } })
+$ResourceAccess += @($ResolvedScopes | ForEach-Object { @{ Id = $_.Id; Type = "Scope" } })
+$OtherResources  = @()
+if ($App) {
+    foreach ($rra in $App.RequiredResourceAccess) {
+        if ($rra.ResourceAppId -eq $GraphAppId) {
+            foreach ($ra in $rra.ResourceAccess) {
+                if (-not ($ResourceAccess | Where-Object { $_.Id -eq $ra.Id -and $_.Type -eq $ra.Type })) {
+                    $ResourceAccess += @{ Id = $ra.Id; Type = $ra.Type }
+                }
+            }
+        }
+        else {
+            $OtherResources += @{
+                ResourceAppId  = $rra.ResourceAppId
+                ResourceAccess = @($rra.ResourceAccess | ForEach-Object { @{ Id = $_.Id; Type = $_.Type } })
+            }
+        }
     }
 }
-catch {
-    Write-Warn "Could not read staff list: $($_.Exception.Message)"
-}
+$RequiredResourceAccess = @(
+    @{
+        ResourceAppId  = $GraphAppId
+        ResourceAccess = $ResourceAccess
+    }
+) + $OtherResources
 
-$RunnerStaff = $Staff | Where-Object { $_.AdditionalProperties.emailAddress -eq $ctx.Account }
-if ($RunnerStaff) {
-    Write-Ok "$($ctx.Account) was auto-added as '$($RunnerStaff.AdditionalProperties.role)'"
+if ($DryRun) {
+    if ($App) { Write-DryRun "Would update API permissions on $($App.AppId)" }
+    else      { Write-DryRun "Would create app registration '$AppName' (single tenant)" }
 }
 else {
-    Write-Ok "$($ctx.Account) was NOT auto-added to staff"
-}
-#endregion
-
-#region Add administrators
-Write-Step "Adding administrators"
-foreach ($a in $Admins) {
-    $match = $Staff | Where-Object { $_.AdditionalProperties.emailAddress -eq $a.Mail }
-    if ($match) {
-        if ($match.AdditionalProperties.role -ne "administrator") {
-            try {
-                Update-MgBookingBusinessStaffMember -BookingBusinessId $BusinessId -BookingStaffMemberBaseId $match.Id -BodyParameter @{
-                    "@odata.type" = "#microsoft.graph.bookingStaffMember"
-                    role          = "administrator"
-                } -ErrorAction Stop
-                Write-Ok "$($a.DisplayName) promoted to administrator"
-            }
-            catch { Write-Fail "Could not promote $($a.DisplayName): $($_.Exception.Message)" }
-        }
-        else { Write-Ok "$($a.DisplayName) is already an administrator" }
-        continue
-    }
-
     try {
-        Invoke-WithRetry -What "Staff add for $($a.DisplayName)" -Action {
-            New-MgBookingBusinessStaffMember -BookingBusinessId $BusinessId -BodyParameter @{
-                "@odata.type"              = "#microsoft.graph.bookingStaffMember"
-                displayName                = $a.DisplayName
-                emailAddress               = $a.Mail
-                role                       = "administrator"
-                timeZone                   = $StaffTimeZone
-                useBusinessHours           = $true
-                isEmailNotificationEnabled = $true
-            } -ErrorAction Stop
-        } | Out-Null
-        Write-Ok "$($a.DisplayName) added as administrator"
+        if ($App) {
+            Update-MgApplication -ApplicationId $App.Id -RequiredResourceAccess $RequiredResourceAccess -ErrorAction Stop
+            Write-Ok "Updated API permissions on existing app (existing permissions kept)"
+        }
+        else {
+            $App = New-MgApplication -DisplayName $AppName `
+                -SignInAudience "AzureADMyOrg" `
+                -Notes "Microsoft Bookings management. App-only (secret) for administration; delegated for admin-run booking page creation. Created by $($ctx.Account) on $(Get-Date -Format 'MM.dd.yyyy')." `
+                -RequiredResourceAccess $RequiredResourceAccess -ErrorAction Stop
+            Write-Ok "Created app. AppId: $($App.AppId)"
+        }
     }
     catch {
-        Write-Fail "Could not add $($a.DisplayName): $($_.Exception.Message)"
+        Write-Fail "App registration failed: $($_.Exception.Message)"
+        return
     }
 }
 #endregion
 
-#region Optional: remove runner
-$RunnerIsAdmin = $Admins.Mail -contains $ctx.Account -or $Admins.UserPrincipalName -contains $ctx.Account
-if ($RemoveRunnerFromStaff -and $RunnerStaff -and -not $RunnerIsAdmin) {
-    Write-Step "Removing $($ctx.Account) from staff"
+#region Configure interactive sign-in (redirect URIs)
+Write-Step "Configuring Mobile and desktop sign-in for PowerShell"
+if ($DryRun) {
+    Write-DryRun "Would add redirect URIs: http://localhost, nativeclient, WAM broker"
+}
+else {
+    $RedirectUris = @(
+        "http://localhost",
+        "https://login.microsoftonline.com/common/oauth2/nativeclient",
+        "ms-appx-web://Microsoft.AAD.BrokerPlugin/$($App.AppId)"   # Windows sign-in broker (WAM)
+    )
     try {
-        Remove-MgBookingBusinessStaffMember -BookingBusinessId $BusinessId -BookingStaffMemberBaseId $RunnerStaff.Id -ErrorAction Stop
-        Write-Ok "Removed"
+        Update-MgApplication -ApplicationId $App.Id -PublicClient @{ RedirectUris = $RedirectUris } -ErrorAction Stop
+        $RedirectUris | ForEach-Object { Write-Ok $_ }
     }
-    catch { Write-Fail "Could not remove runner: $($_.Exception.Message)" }
+    catch {
+        Write-Fail "Redirect URI configuration failed: $($_.Exception.Message)"
+    }
 }
 #endregion
 
-#region Optional: publish
-if ($PublishOnCreate) {
-    Write-Step "Publishing booking page"
+#region Create enterprise app (service principal)
+Write-Step "Creating enterprise application (service principal)"
+if ($DryRun) {
+    Write-DryRun "Would create service principal for '$AppName'"
+}
+else {
     try {
-        Publish-MgBookingBusiness -BookingBusinessId $BusinessId -ErrorAction Stop
-        Write-Ok "Published"
+        $Sp = Get-MgServicePrincipal -Filter "appId eq '$($App.AppId)'" -ErrorAction SilentlyContinue
+        if (-not $Sp) {
+            $Sp = New-MgServicePrincipal -AppId $App.AppId -Tags "WindowsAzureActiveDirectoryIntegratedApp" -ErrorAction Stop
+            Write-Ok "Service principal created. ObjectId: $($Sp.Id)"
+            Start-Sleep -Seconds 10   # replication buffer before consent
+        }
+        else {
+            Write-Ok "Service principal already exists. ObjectId: $($Sp.Id)"
+        }
     }
-    catch { Write-Fail "Publish failed: $($_.Exception.Message)" }
+    catch {
+        Write-Fail "Service principal creation failed: $($_.Exception.Message)"
+        return
+    }
+}
+#endregion
+
+#region Grant admin consent - application permissions
+Write-Step "Granting admin consent for application permissions"
+$ExistingAssignments = @()
+if (-not $DryRun) {
+    try { $ExistingAssignments = @(Get-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $Sp.Id -All -ErrorAction Stop) }
+    catch { Write-Warn "Could not read existing grants: $($_.Exception.Message)" }
+}
+foreach ($role in $ResolvedRoles) {
+    if ($DryRun) { Write-DryRun "Would grant $($role.Value)"; continue }
+    try {
+        $already = $ExistingAssignments | Where-Object { $_.AppRoleId -eq $role.Id -and $_.ResourceId -eq $GraphSp.Id }
+        if ($already) { Write-Ok "$($role.Value) already granted"; continue }
+
+        New-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $Sp.Id `
+            -PrincipalId $Sp.Id -ResourceId $GraphSp.Id -AppRoleId $role.Id -ErrorAction Stop | Out-Null
+        Write-Ok "Granted $($role.Value)"
+    }
+    catch {
+        Write-Fail "Consent for $($role.Value) failed: $($_.Exception.Message)"
+    }
+}
+#endregion
+
+#region Grant admin consent - delegated permissions
+Write-Step "Granting tenant-wide admin consent for delegated permissions"
+$ScopeString = ($ResolvedScopes | ForEach-Object Value) -join " "
+if ($DryRun) {
+    Write-DryRun "Would grant (all users): $ScopeString"
+}
+elseif ($ScopeString) {
+    try {
+        $grant = Get-MgOauth2PermissionGrant -Filter "clientId eq '$($Sp.Id)' and consentType eq 'AllPrincipals' and resourceId eq '$($GraphSp.Id)'" -ErrorAction Stop |
+            Select-Object -First 1
+        if ($grant) {
+            $merged = (@($grant.Scope -split ' ') + @($ScopeString -split ' ') | Where-Object { $_ } | Sort-Object -Unique) -join " "
+            Update-MgOauth2PermissionGrant -OAuth2PermissionGrantId $grant.Id -Scope $merged -ErrorAction Stop
+            Write-Ok "Updated existing grant: $merged"
+        }
+        else {
+            New-MgOauth2PermissionGrant -ClientId $Sp.Id -ConsentType "AllPrincipals" -ResourceId $GraphSp.Id -Scope $ScopeString -ErrorAction Stop | Out-Null
+            Write-Ok "Granted: $ScopeString"
+        }
+    }
+    catch {
+        Write-Fail "Delegated consent failed: $($_.Exception.Message)"
+    }
+}
+#endregion
+
+#region Create client secret
+$SecretValue = $null
+$SecretEnd   = (Get-Date).AddMonths($SecretMonths)
+if (-not $CreateSecret) {
+    Write-Step "Skipping client secret (existing app, not requested)"
+}
+else {
+    Write-Step "Creating client secret ($SecretMonths months)"
+    if ($DryRun) {
+        Write-DryRun "Would create secret expiring $($SecretEnd.ToString('MM.dd.yyyy'))"
+    }
+    else {
+        try {
+            $NewSecret = Add-MgApplicationPassword -ApplicationId $App.Id -PasswordCredential @{
+                DisplayName = "Bookings-Secret-$(Get-Date -Format 'yyyyMMdd')"
+                EndDateTime = $SecretEnd
+            } -ErrorAction Stop
+            $SecretValue = $NewSecret.SecretText
+            Write-Ok "Secret created. Expires $($SecretEnd.ToString('MM.dd.yyyy'))"
+        }
+        catch {
+            Write-Fail "Secret creation failed: $($_.Exception.Message)"
+        }
+    }
 }
 #endregion
 
 #region Summary
-Write-Step "Final staff list"
-try {
-    Get-MgBookingBusinessStaffMember -BookingBusinessId $BusinessId -All -ErrorAction Stop | ForEach-Object {
-        [PSCustomObject]@{
-            DisplayName = $_.AdditionalProperties.displayName
-            Email       = $_.AdditionalProperties.emailAddress
-            Role        = $_.AdditionalProperties.role
-        }
-    } | Format-Table -AutoSize
+Write-Host "`n================ SUMMARY ================" -ForegroundColor White
+Write-Host ("Tenant ID        : {0}" -f $TenantId)
+Write-Host ("App name         : {0}" -f $AppName)
+Write-Host ("Application ID   : {0}" -f $(if ($App) { $App.AppId } else { "<dry run>" }))
+Write-Host ("App-only perms   : {0}" -f (($ResolvedRoles  | ForEach-Object Value) -join ", "))
+Write-Host ("Delegated perms  : {0}" -f (($ResolvedScopes | ForEach-Object Value) -join ", "))
+if ($CreateSecret) { Write-Host ("Secret expires   : {0}" -f $SecretEnd.ToString('MM.dd.yyyy')) }
+else               { Write-Host  "Secret           : unchanged (existing secrets still valid)" }
+if ($SecretValue) {
+    Write-Host "Client secret    : $SecretValue" -ForegroundColor Yellow
+    Write-Host "`nCopy the secret into your password vault now. It cannot be retrieved again." -ForegroundColor Yellow
 }
-catch { Write-Warn "Could not read final staff list: $($_.Exception.Message)" }
-
-Write-Host "================ SUMMARY ================" -ForegroundColor White
-Write-Host "Page name  : $PageName"
-Write-Host "Booking ID : $BusinessId"
-Write-Host "Admins     : $(($Admins | ForEach-Object Mail) -join ', ')"
-Write-Host "Published  : $PublishOnCreate"
+Write-Host "`nNew-SharedBookingPage.ps1 needs only the Tenant ID and Application ID above (no secret)." -ForegroundColor Gray
+Write-Host "Add-BookingPageAdmin.ps1 needs the Tenant ID, Application ID and client secret." -ForegroundColor Gray
+Write-Host "New app-only permissions can take a few minutes to show up in tokens." -ForegroundColor Gray
 Write-Host "=========================================" -ForegroundColor White
+
+if (-not $DryRun -and $SecretValue -and (Read-Host "`nCopy secret to clipboard? (Y/N) [N]") -match '^[Yy]') {
+    Set-Clipboard -Value $SecretValue
+    Write-Ok "Secret copied to clipboard"
+}
 
 Disconnect-MgGraph | Out-Null
 Write-Host "`nDone." -ForegroundColor Green
